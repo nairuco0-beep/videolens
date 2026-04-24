@@ -134,11 +134,16 @@ export default function HomePage() {
         const n = Math.min(p + 1, 4);
         setUploadProgress(72 + n * 6); // 78→96%
         return n;
-      }), 6000);
+      }), 4000);
+
+      // 90-second timeout: don't let the user wait forever
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 90_000);
 
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           fileUri: geminiFile.uri,
           mimeType: geminiFile.mimeType || file.type,
@@ -146,6 +151,7 @@ export default function HomePage() {
           fileSize: file.size,
         }),
       });
+      clearTimeout(timeout);
       clearInterval(iv);
 
       if (!res.ok) {
@@ -163,8 +169,10 @@ export default function HomePage() {
 
     } catch (err: any) {
       console.error('Upload/analyze failed:', err);
-      const msg = String(err?.message || '');
+      const msg = String(err?.message || err?.name || '');
+      const isAbort = err?.name === 'AbortError' || msg.includes('abort');
       setErrorMsg(
+        isAbort ? 'AI 分析超时（>90秒），请稍后重试或换一个较短视频' :
         msg.includes('API Key') || msg.includes('未配置') ? 'Gemini API Key 未配置，请联系管理员' :
         msg.includes('网络') ? '网络错误，请检查网络连接后重试' :
         msg.includes('处理失败') ? 'Gemini 视频处理失败，请重试' :

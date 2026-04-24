@@ -2,20 +2,31 @@ import { GoogleGenAI } from '@google/genai';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
 
-// @google/genai SDK only supports gemini-2.0+ models
-// Try flash-lite first (less prone to overloading), fall back to regular flash
+// Use only flash-lite to keep things fast; fall back to flash only if 404
 const MODELS_TO_TRY = ['gemini-2.0-flash-lite', 'gemini-2.0-flash'];
-const MODEL = MODELS_TO_TRY[0];
 
 // Sleep helper
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-// Wait for file to be processed by Gemini
+// Promise-race timeout helper — rejects if ms elapsed
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
+// Wait for file to be processed by Gemini (max 60s)
 async function waitForFileActive(fileName: string): Promise<any> {
   let file = await ai.files.get({ name: fileName });
-  while (file.state === 'PROCESSING') {
-    await sleep(2000);
+  let polls = 0;
+  while (file.state === 'PROCESSING' && polls < 20) {
+    await sleep(3000);
     file = await ai.files.get({ name: fileName });
+    polls++;
   }
   if (file.state !== 'ACTIVE') {
     throw new Error(`File ${fileName} failed processing: ${file.state}`);
@@ -154,7 +165,10 @@ function parseGeminiJson(text: string): any {
   }
 }
 
-// Run a specific analysis on an uploaded video — with retry on 503/overloaded errors
+// Per-call timeout for Gemini generateContent (25 seconds)
+const GENERATE_TIMEOUT_MS = 25_000;
+
+// Run a specific analysis on an uploaded video — with retry & timeout
 export async function analyzeVideo(
   fileUri: string,
   fileMimeType: string,
@@ -178,14 +192,17 @@ export async function analyzeVideo(
     ];
   }
 
-  // prompts type gets one extra retry since it often hits 503 on first attempt
-  const maxAttempts = analysisType === 'prompts' ? 3 : 2;
-
   let lastError: any;
   for (const model of MODELS_TO_TRY) {
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    // Only 2 attempts per model — keep total time short
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const response = await ai.models.generateContent({ model, contents });
+        console.log(`[gemini] ${analysisType} → ${model} attempt ${attempt + 1}`);
+        const response = await withTimeout(
+          ai.models.generateContent({ model, contents }),
+          GENERATE_TIMEOUT_MS,
+          `${analysisType}/${model}`
+        );
         return parseGeminiJson(response.text || '');
       } catch (err: any) {
         lastError = err;
@@ -193,25 +210,27 @@ export async function analyzeVideo(
         const is503 = msg.includes('503') || msg.includes('overloaded') || msg.includes('UNAVAILABLE');
         const is429 = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
         const is404 = msg.includes('404') || msg.includes('not found') || msg.includes('NOT_FOUND');
+        const isTimeout = msg.includes('timed out');
 
         if (is404) {
-          console.warn(`[gemini] ${model} returned 404, trying next model...`);
-          break; // try next model immediately
+          console.warn(`[gemini] ${model} 404, trying next model`);
+          break;
         }
-        if (is503 && attempt < maxAttempts - 1) {
-          const wait = (attempt + 1) * 8000; // 8s, 16s
-          console.warn(`[gemini] ${model} overloaded, retrying in ${wait / 1000}s...`);
-          await sleep(wait);
+        if (isTimeout) {
+          console.warn(`[gemini] ${model} timed out, trying next model`);
+          break; // don't retry same model on timeout, try next
+        }
+        if (is503 && attempt === 0) {
+          console.warn(`[gemini] ${model} overloaded, quick retry in 3s`);
+          await sleep(3000);
           continue;
         }
-        if (is429 && attempt < maxAttempts - 1) {
-          const wait = 30000;
-          console.warn(`[gemini] ${model} rate limited, retrying in ${wait / 1000}s...`);
-          await sleep(wait);
+        if (is429 && attempt === 0) {
+          console.warn(`[gemini] ${model} rate limited, retry in 5s`);
+          await sleep(5000);
           continue;
         }
-        // Other errors or exhausted retries → try next model
-        console.warn(`[gemini] ${model} failed (${msg.substring(0, 60)}), trying next model...`);
+        console.warn(`[gemini] ${model} failed: ${msg.substring(0, 80)}, trying next model`);
         break;
       }
     }
