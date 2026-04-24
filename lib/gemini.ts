@@ -1,52 +1,45 @@
-import { GoogleGenAI } from '@google/genai';
+/**
+ * lib/gemini.ts  (Skyline OneAPI — OpenAI-compatible gateway)
+ * Base URL : https://oneapi.itniotech.cn
+ * Model    : gemini-2.0-flash  (vision-capable, fast, stable)
+ */
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
+const ONEAPI_BASE = (process.env.ONEAPI_BASE_URL || 'https://oneapi.itniotech.cn').replace(/\/$/, '');
+const ONEAPI_KEY  = process.env.ONEAPI_API_KEY || '';
+const MODEL       = process.env.ONEAPI_MODEL   || 'gemini-2.0-flash';
 
-// Use only flash-lite to keep things fast; fall back to flash only if 404
-const MODELS_TO_TRY = ['gemini-2.0-flash-lite', 'gemini-2.0-flash'];
+// ── helpers ───────────────────────────────────────────────────────────────────
 
-// Sleep helper
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
-// Promise-race timeout helper — rejects if ms elapsed
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
     promise.then(
-      (v) => { clearTimeout(timer); resolve(v); },
-      (e) => { clearTimeout(timer); reject(e); },
+      v => { clearTimeout(timer); resolve(v); },
+      e => { clearTimeout(timer); reject(e); },
     );
   });
 }
 
-// Wait for file to be processed by Gemini (max 60s)
-async function waitForFileActive(fileName: string): Promise<any> {
-  let file = await ai.files.get({ name: fileName });
-  let polls = 0;
-  while (file.state === 'PROCESSING' && polls < 20) {
-    await sleep(3000);
-    file = await ai.files.get({ name: fileName });
-    polls++;
+// Parse JSON from model response (handles markdown code-fences)
+function parseGeminiJson(text: string): any {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const jsonStr = (fenced ? fenced[1] : text).trim();
+  try {
+    return JSON.parse(jsonStr);
+  } catch {
+    const objMatch = text.match(/\{[\s\S]*\}/) || text.match(/\[[\s\S]*\]/);
+    if (objMatch) {
+      try { return JSON.parse(objMatch[0]); } catch {}
+    }
+    return { rawText: text, parseError: true };
   }
-  if (file.state !== 'ACTIVE') {
-    throw new Error(`File ${fileName} failed processing: ${file.state}`);
-  }
-  return file;
 }
 
-// Upload video to Gemini and wait for processing
-export async function uploadVideoToGemini(videoBuffer: Buffer, mimeType: string, displayName: string) {
-  const file = await ai.files.upload({
-    file: new Blob([new Uint8Array(videoBuffer)], { type: mimeType }),
-    config: { displayName, mimeType },
-  });
-  if (!file.name) throw new Error('File upload returned no name');
-  const activeFile = await waitForFileActive(file.name);
-  return activeFile;
-}
+// ── prompts ───────────────────────────────────────────────────────────────────
 
-// Structured prompts for each analysis type
-const PROMPTS = {
+export const PROMPTS = {
   strategy: `你是一位顶级短视频营销专家。请分析这个视频的营销策略，返回严格的JSON格式（不要包含markdown代码块标记）：
 {
   "structure": {
@@ -149,121 +142,160 @@ Prompts MUST be in English. Be concise but descriptive. Identify 3-6 key scenes 
 }`,
 };
 
-// Parse JSON from Gemini response (handles markdown code blocks)
-function parseGeminiJson(text: string): any {
-  const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/) || [null, text];
-  const jsonStr = (jsonMatch[1] || text).trim();
-  try {
-    return JSON.parse(jsonStr);
-  } catch {
-    // Try to find a JSON object or array in the text
-    const objMatch = text.match(/\{[\s\S]*\}/) || text.match(/\[[\s\S]*\]/);
-    if (objMatch) {
-      try { return JSON.parse(objMatch[0]); } catch {}
+// ── core API call ─────────────────────────────────────────────────────────────
+
+const CALL_TIMEOUT_MS = 60_000; // 60s per analysis step
+
+async function callOneAPI(
+  messages: { role: string; content: any }[],
+  retries = 2,
+): Promise<string> {
+  let lastErr: any;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      if (attempt > 0) {
+        const delay = attempt === 1 ? 4000 : 8000;
+        console.log(`[oneapi] retry ${attempt} in ${delay / 1000}s…`);
+        await sleep(delay);
+      }
+
+      const res = await withTimeout(
+        fetch(`${ONEAPI_BASE}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${ONEAPI_KEY}`,
+          },
+          body: JSON.stringify({
+            model: MODEL,
+            messages,
+            max_tokens: 4096,
+            temperature: 0.3,
+          }),
+        }),
+        CALL_TIMEOUT_MS,
+        'callOneAPI',
+      );
+
+      if (!res.ok) {
+        const body = await res.text();
+        const err = new Error(`HTTP ${res.status}: ${body.substring(0, 200)}`);
+        (err as any).status = res.status;
+        throw err;
+      }
+
+      const data = await res.json();
+      return data.choices?.[0]?.message?.content ?? '';
+    } catch (err: any) {
+      lastErr = err;
+      const status = err?.status ?? 0;
+      const msg = String(err?.message || '');
+      if (status === 401 || status === 403 || status === 404) break;
+      if (attempt >= retries) break;
+      console.warn(`[oneapi] attempt ${attempt + 1} failed: ${msg.substring(0, 80)}`);
     }
-    return { rawText: text, parseError: true };
   }
+  throw lastErr;
 }
 
-// Per-call timeout for Gemini generateContent (25 seconds)
-const GENERATE_TIMEOUT_MS = 25_000;
+// ── public interface ──────────────────────────────────────────────────────────
 
-// Run a specific analysis on an uploaded video — with retry & timeout
+/**
+ * Run a single analysis step.
+ * @param videoBase64  Base64-encoded video bytes (empty string for 'comments' type)
+ * @param mimeType     e.g. 'video/mp4'
+ * @param analysisType One of the PROMPTS keys
+ * @param extraText    Optional extra text appended to the prompt
+ */
 export async function analyzeVideo(
-  fileUri: string,
-  fileMimeType: string,
+  videoBase64: string,
+  mimeType: string,
   analysisType: keyof typeof PROMPTS,
-  extraText?: string
+  extraText?: string,
 ) {
-  const contents: any[] = [
-    {
-      role: 'user',
-      parts: [
-        { fileData: { fileUri, mimeType: fileMimeType } },
-        { text: extraText ? `${PROMPTS[analysisType]}\n\n评论内容：\n${extraText}` : PROMPTS[analysisType] },
-      ],
-    },
-  ];
+  const promptText = extraText
+    ? `${PROMPTS[analysisType]}\n\n评论内容：\n${extraText}`
+    : PROMPTS[analysisType];
 
-  // Comments don't need the video file
-  if (analysisType === 'comments') {
-    contents[0].parts = [
-      { text: extraText ? `${PROMPTS[analysisType]}\n\n评论内容：\n${extraText}` : PROMPTS[analysisType] },
+  let messages: { role: string; content: any }[];
+
+  if (analysisType === 'comments' || !videoBase64) {
+    messages = [{ role: 'user', content: promptText }];
+  } else {
+    messages = [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: { url: `data:${mimeType};base64,${videoBase64}` },
+          },
+          { type: 'text', text: promptText },
+        ],
+      },
     ];
   }
 
-  let lastError: any;
-  for (const model of MODELS_TO_TRY) {
-    // Only 2 attempts per model — keep total time short
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        console.log(`[gemini] ${analysisType} → ${model} attempt ${attempt + 1}`);
-        const response = await withTimeout(
-          ai.models.generateContent({ model, contents }),
-          GENERATE_TIMEOUT_MS,
-          `${analysisType}/${model}`
-        );
-        return parseGeminiJson(response.text || '');
-      } catch (err: any) {
-        lastError = err;
-        const msg = String(err?.message || '');
-        const is503 = msg.includes('503') || msg.includes('overloaded') || msg.includes('UNAVAILABLE');
-        const is429 = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
-        const is404 = msg.includes('404') || msg.includes('not found') || msg.includes('NOT_FOUND');
-        const isTimeout = msg.includes('timed out');
-
-        if (is404) {
-          console.warn(`[gemini] ${model} 404, trying next model`);
-          break;
-        }
-        if (isTimeout) {
-          console.warn(`[gemini] ${model} timed out, trying next model`);
-          break; // don't retry same model on timeout, try next
-        }
-        if (is503 && attempt === 0) {
-          console.warn(`[gemini] ${model} overloaded, quick retry in 3s`);
-          await sleep(3000);
-          continue;
-        }
-        if (is429 && attempt === 0) {
-          console.warn(`[gemini] ${model} rate limited, retry in 5s`);
-          await sleep(5000);
-          continue;
-        }
-        console.warn(`[gemini] ${model} failed: ${msg.substring(0, 80)}, trying next model`);
-        break;
-      }
-    }
-  }
-  throw lastError;
+  console.log(`[oneapi] ${analysisType} → ${MODEL}`);
+  const text = await callOneAPI(messages);
+  return parseGeminiJson(text);
 }
 
-
-// Run full analysis pipeline (sequential to manage quota)
+/**
+ * Run full analysis from a raw video Buffer (local / small-file path).
+ */
 export async function runFullAnalysis(videoBuffer: Buffer, mimeType: string, fileName: string) {
-  const file = await uploadVideoToGemini(videoBuffer, mimeType, fileName);
-  const uri = file.uri!;
-  const mime = file.mimeType || mimeType;
+  const videoBase64 = videoBuffer.toString('base64');
+  return _runAllSteps(videoBase64, mimeType, fileName);
+}
 
-  console.log('[gemini] Running strategy analysis...');
-  const strategy = await analyzeVideo(uri, mime, 'strategy');
+/**
+ * Run full analysis from a public URL (Vercel Blob path).
+ * Downloads the video server-side, converts to base64, then runs all steps.
+ */
+export async function runFullAnalysisFromUrl(url: string, mimeType: string, fileName: string) {
+  console.log(`[oneapi] Fetching video from URL: ${url}`);
 
-  console.log('[gemini] Running scenes analysis...');
-  const scenes = await analyzeVideo(uri, mime, 'scenes');
+  const videoRes = await withTimeout(
+    fetch(url),
+    120_000, // 2-min download timeout for large files
+    'fetchVideoFromUrl',
+  );
 
-  console.log('[gemini] Running prompts analysis...');
-  const prompts = await analyzeVideo(uri, mime, 'prompts');
+  if (!videoRes.ok) {
+    throw new Error(`Failed to download video from Blob: HTTP ${videoRes.status}`);
+  }
 
-  console.log('[gemini] Running script analysis...');
-  const script = await analyzeVideo(uri, mime, 'script');
+  const arrayBuffer = await videoRes.arrayBuffer();
+  const videoBuffer = Buffer.from(arrayBuffer);
+  const sizeMB = (videoBuffer.byteLength / 1024 / 1024).toFixed(2);
+  console.log(`[oneapi] Video downloaded: ${sizeMB} MB, converting to base64…`);
+
+  const videoBase64 = videoBuffer.toString('base64');
+  console.log(`[oneapi] base64 ready (${(videoBase64.length / 1024 / 1024).toFixed(2)} MB encoded), starting analysis…`);
+
+  return _runAllSteps(videoBase64, mimeType, fileName);
+}
+
+/** Internal: run all 4 analysis steps sequentially */
+async function _runAllSteps(videoBase64: string, mimeType: string, fileName: string) {
+  console.log('[oneapi] Running strategy analysis…');
+  const strategy = await analyzeVideo(videoBase64, mimeType, 'strategy');
+
+  console.log('[oneapi] Running scenes analysis…');
+  const scenes = await analyzeVideo(videoBase64, mimeType, 'scenes');
+
+  console.log('[oneapi] Running prompts analysis…');
+  const prompts = await analyzeVideo(videoBase64, mimeType, 'prompts');
+
+  console.log('[oneapi] Running script analysis…');
+  const script = await analyzeVideo(videoBase64, mimeType, 'script');
 
   return {
     strategy,
-    scenes: Array.isArray(scenes.scenes) ? scenes.scenes : (scenes.scenes || scenes),
+    scenes: Array.isArray(scenes.scenes) ? scenes.scenes : (scenes.scenes ?? scenes),
     prompts,
     script,
-    videoInfo: { fileName, geminiFileUri: uri, geminiFileMimeType: mime },
+    videoInfo: { fileName, model: MODEL },
   };
 }
-
-export { PROMPTS };

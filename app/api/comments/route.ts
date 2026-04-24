@@ -3,8 +3,8 @@ import { analyzeVideo } from '@/lib/gemini';
 
 export async function POST(request: NextRequest) {
   try {
-    if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'your_gemini_api_key_here') {
-      return NextResponse.json({ error: '请先配置 Gemini API Key' }, { status: 400 });
+    if (!process.env.ONEAPI_API_KEY) {
+      return NextResponse.json({ error: '请先配置 ONEAPI_API_KEY' }, { status: 400 });
     }
 
     const { comments } = await request.json();
@@ -12,7 +12,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: '请提供评论内容' }, { status: 400 });
     }
 
-    // Use Gemini to analyze comments (text-only, no video needed)
+    // Text-only call — no video base64 needed for comments analysis
     const result = await analyzeVideo('', '', 'comments', comments);
 
     return NextResponse.json(result);

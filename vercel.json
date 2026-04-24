@@ -4,7 +4,11 @@
   "outputDirectory": ".next",
   "functions": {
     "app/api/analyze/route.ts": {
-      "maxDuration": 300
+      "maxDuration": 300,
+      "memory": 3008
+    },
+    "app/api/blob-upload/route.ts": {
+      "maxDuration": 60
     },
     "app/api/upload-video/route.ts": {
       "maxDuration": 120
@@ -14,6 +18,9 @@
     },
     "app/api/upload/route.ts": {
       "maxDuration": 60
+    },
+    "app/api/gemini-key/route.ts": {
+      "maxDuration": 10
     }
   }
 }
