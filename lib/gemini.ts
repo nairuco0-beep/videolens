@@ -2,13 +2,19 @@ import { GoogleGenAI } from '@google/genai';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
 
-const MODEL = 'gemini-2.0-flash';
+// @google/genai SDK only supports gemini-2.0+ models
+// Try flash-lite first (less prone to overloading), fall back to regular flash
+const MODELS_TO_TRY = ['gemini-2.0-flash-lite', 'gemini-2.0-flash'];
+const MODEL = MODELS_TO_TRY[0];
+
+// Sleep helper
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 // Wait for file to be processed by Gemini
 async function waitForFileActive(fileName: string): Promise<any> {
   let file = await ai.files.get({ name: fileName });
   while (file.state === 'PROCESSING') {
-    await new Promise(r => setTimeout(r, 2000));
+    await sleep(2000);
     file = await ai.files.get({ name: fileName });
   }
   if (file.state !== 'ACTIVE') {
@@ -21,12 +27,8 @@ async function waitForFileActive(fileName: string): Promise<any> {
 export async function uploadVideoToGemini(videoBuffer: Buffer, mimeType: string, displayName: string) {
   const file = await ai.files.upload({
     file: new Blob([new Uint8Array(videoBuffer)], { type: mimeType }),
-    config: {
-      displayName,
-      mimeType,
-    },
+    config: { displayName, mimeType },
   });
-
   if (!file.name) throw new Error('File upload returned no name');
   const activeFile = await waitForFileActive(file.name);
   return activeFile;
@@ -82,18 +84,18 @@ const PROMPTS = {
 }
 请识别视频中的每一个明显镜头切换。`,
 
-  prompts: `你是一位AI视频生成专家。基于这个视频的视觉风格和内容，生成可直接用于Sora或Kling等AI视频生成工具的提示词。返回严格的JSON格式（不要包含markdown代码块标记）：
+  prompts: `You are an AI video generation expert. Analyze this video and generate prompts for AI video tools (Sora, Kling, MiniMax). Return strict JSON only, no markdown code blocks:
 {
-  "overallPrompt": "完整的英文视频风格提示词，包含画面风格、色调、构图、节奏等",
+  "overallPrompt": "English prompt describing video style, color tone, composition, camera movement, pacing, lighting",
   "scenePrompts": [
     {
       "sceneId": 1,
-      "timeRange": "0:00-0:03",
-      "prompt": "这个镜头的英文AI生成提示词"
+      "timeRange": "0:00-0:05",
+      "prompt": "English prompt for this scene with visual details, lighting, camera movement"
     }
   ]
 }
-提示词必须用英文，要详细描述视觉元素、光线、色彩、运镜等细节。`,
+Prompts MUST be in English. Be concise but descriptive. Identify 3-6 key scenes maximum.`,
 
   script: `你是一位专业的视频脚本分析师。请转录这个视频中的所有语音内容，并进行结构化分段。返回严格的JSON格式（不要包含markdown代码块标记）：
 {
@@ -136,7 +138,23 @@ const PROMPTS = {
 }`,
 };
 
-// Run a specific analysis on an uploaded video
+// Parse JSON from Gemini response (handles markdown code blocks)
+function parseGeminiJson(text: string): any {
+  const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/) || [null, text];
+  const jsonStr = (jsonMatch[1] || text).trim();
+  try {
+    return JSON.parse(jsonStr);
+  } catch {
+    // Try to find a JSON object or array in the text
+    const objMatch = text.match(/\{[\s\S]*\}/) || text.match(/\[[\s\S]*\]/);
+    if (objMatch) {
+      try { return JSON.parse(objMatch[0]); } catch {}
+    }
+    return { rawText: text, parseError: true };
+  }
+}
+
+// Run a specific analysis on an uploaded video — with retry on 503/overloaded errors
 export async function analyzeVideo(
   fileUri: string,
   fileMimeType: string,
@@ -153,55 +171,79 @@ export async function analyzeVideo(
     },
   ];
 
-  // For comments analysis, we don't need the video
+  // Comments don't need the video file
   if (analysisType === 'comments') {
     contents[0].parts = [
       { text: extraText ? `${PROMPTS[analysisType]}\n\n评论内容：\n${extraText}` : PROMPTS[analysisType] },
     ];
   }
 
-  const response = await ai.models.generateContent({
-    model: MODEL,
-    contents,
-  });
+  // prompts type gets one extra retry since it often hits 503 on first attempt
+  const maxAttempts = analysisType === 'prompts' ? 3 : 2;
 
-  const text = response.text || '';
-  
-  // Parse JSON from response (handle markdown code blocks)
-  const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/) || [null, text];
-  const jsonStr = (jsonMatch[1] || text).trim();
-  
-  try {
-    return JSON.parse(jsonStr);
-  } catch {
-    // If JSON parsing fails, return the raw text wrapped
-    return { rawText: text, parseError: true };
+  let lastError: any;
+  for (const model of MODELS_TO_TRY) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const response = await ai.models.generateContent({ model, contents });
+        return parseGeminiJson(response.text || '');
+      } catch (err: any) {
+        lastError = err;
+        const msg = String(err?.message || '');
+        const is503 = msg.includes('503') || msg.includes('overloaded') || msg.includes('UNAVAILABLE');
+        const is429 = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+        const is404 = msg.includes('404') || msg.includes('not found') || msg.includes('NOT_FOUND');
+
+        if (is404) {
+          console.warn(`[gemini] ${model} returned 404, trying next model...`);
+          break; // try next model immediately
+        }
+        if (is503 && attempt < maxAttempts - 1) {
+          const wait = (attempt + 1) * 8000; // 8s, 16s
+          console.warn(`[gemini] ${model} overloaded, retrying in ${wait / 1000}s...`);
+          await sleep(wait);
+          continue;
+        }
+        if (is429 && attempt < maxAttempts - 1) {
+          const wait = 30000;
+          console.warn(`[gemini] ${model} rate limited, retrying in ${wait / 1000}s...`);
+          await sleep(wait);
+          continue;
+        }
+        // Other errors or exhausted retries → try next model
+        console.warn(`[gemini] ${model} failed (${msg.substring(0, 60)}), trying next model...`);
+        break;
+      }
+    }
   }
+  throw lastError;
 }
 
-// Run full analysis pipeline
+
+// Run full analysis pipeline (sequential to manage quota)
 export async function runFullAnalysis(videoBuffer: Buffer, mimeType: string, fileName: string) {
-  // 1. Upload to Gemini
   const file = await uploadVideoToGemini(videoBuffer, mimeType, fileName);
-  
-  // 2. Run all analyses in parallel
-  const [strategy, scenes, prompts, script] = await Promise.all([
-    analyzeVideo(file.uri, file.mimeType, 'strategy'),
-    analyzeVideo(file.uri, file.mimeType, 'scenes'),
-    analyzeVideo(file.uri, file.mimeType, 'prompts'),
-    analyzeVideo(file.uri, file.mimeType, 'script'),
-  ]);
+  const uri = file.uri!;
+  const mime = file.mimeType || mimeType;
+
+  console.log('[gemini] Running strategy analysis...');
+  const strategy = await analyzeVideo(uri, mime, 'strategy');
+
+  console.log('[gemini] Running scenes analysis...');
+  const scenes = await analyzeVideo(uri, mime, 'scenes');
+
+  console.log('[gemini] Running prompts analysis...');
+  const prompts = await analyzeVideo(uri, mime, 'prompts');
+
+  console.log('[gemini] Running script analysis...');
+  const script = await analyzeVideo(uri, mime, 'script');
 
   return {
     strategy,
-    scenes: scenes.scenes || scenes,
+    scenes: Array.isArray(scenes.scenes) ? scenes.scenes : (scenes.scenes || scenes),
     prompts,
     script,
-    videoInfo: {
-      fileName,
-      geminiFileUri: file.uri,
-      geminiFileMimeType: file.mimeType,
-    },
+    videoInfo: { fileName, geminiFileUri: uri, geminiFileMimeType: mime },
   };
 }
 

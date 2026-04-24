@@ -51,31 +51,52 @@ export default function AnalyzePage() {
   const data = analysisData || mockAnalysis;
   const comments = commentResults || mockComments;
 
+  // Helper: check if an analysis step failed
+  const isStepFailed = (step: any) => step && step._error === true;
+  const stepError = (step: any) => step?._errorMsg || 'AI 分析失败';
+
+  // Count partial failures in real analysis
+  const partialFailures = analysisData ? [
+    analysisData.strategy, analysisData.prompts, analysisData.script
+  ].filter(isStepFailed).length : 0;
+
   useEffect(() => {
     const storedAnalysis = sessionStorage.getItem('analysisResult');
     const storedVideo = sessionStorage.getItem('uploadedVideo');
+
     if (storedAnalysis) {
       try {
         const result = JSON.parse(storedAnalysis);
-        if (result.analysis) {
+        // API returns { strategy, scenes, prompts, script } directly
+        // It may be nested under result.analysis or at result level
+        const src = result.analysis || result;
+        if (src.strategy || src.scenes || src.prompts || src.script) {
           setAnalysisData({
             videoInfo: { fileName: result.fileName, fileSize: result.fileSize, duration: 25 },
-            strategy: result.analysis.strategy,
-            scenes: result.analysis.scenes || [],
-            prompts: result.analysis.prompts,
-            script: result.analysis.script,
+            strategy: src.strategy,
+            scenes: Array.isArray(src.scenes) ? src.scenes : (src.scenes?.scenes || []),
+            prompts: src.prompts,
+            script: src.script,
           });
         }
-      } catch {}
+      } catch (e) { console.error('Failed to parse analysisResult:', e); }
     }
+
     if (storedVideo) {
       try {
         const info = JSON.parse(storedVideo);
+        // Blob URLs stay valid within the same browser tab across client-side navigation
         setVideoUrl(info.videoUrl || '');
-        setVideoFileName(info.fileName || data.videoInfo.fileName);
-        setVideoFileSize(info.fileSize || data.videoInfo.fileSize);
-      } catch { setVideoFileName(data.videoInfo.fileName); setVideoFileSize(data.videoInfo.fileSize); }
-    } else { setVideoFileName(data.videoInfo.fileName); setVideoFileSize(data.videoInfo.fileSize); }
+        setVideoFileName(info.fileName || '');
+        setVideoFileSize(info.fileSize || 0);
+      } catch { 
+        setVideoFileName(data.videoInfo.fileName); 
+        setVideoFileSize(data.videoInfo.fileSize); 
+      }
+    } else { 
+      setVideoFileName(data.videoInfo.fileName); 
+      setVideoFileSize(data.videoInfo.fileSize); 
+    }
   }, []);
 
   const copyToClipboard = (text: string, id: string) => {
@@ -106,6 +127,25 @@ export default function AnalyzePage() {
   const toggleFullscreen = () => {
     const el = videoRef.current?.parentElement;
     if (el) { document.fullscreenElement ? document.exitFullscreen() : el.requestFullscreen(); }
+  };
+
+  const analyzeComments = async () => {
+    if (!commentText.trim()) return;
+    setIsAnalyzingComments(true);
+    try {
+      const res = await fetch('/api/comments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ comments: commentText }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const result = await res.json();
+      setCommentResults(result);
+    } catch (e) {
+      console.error('Comment analysis failed:', e);
+    } finally {
+      setIsAnalyzingComments(false);
+    }
   };
 
   const generateEcovoxScript = () => {
@@ -149,67 +189,112 @@ export default function AnalyzePage() {
   ];
 
   return (
-    <div className="max-w-[1440px] mx-auto px-6 py-6">
+    <div style={{ maxWidth: '1140px', margin: '0 auto', padding: '24px 24px 60px' }}>
       {/* Header */}
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-lg font-bold text-foreground">{videoFileName}</h1>
-          <p className="text-xs text-muted mt-0.5">
-            {(videoFileSize / 1024 / 1024).toFixed(2)} MB
-            {analysisData ? <span className="text-success ml-2">✓ AI分析完成</span> : <span className="text-muted ml-2">Demo模式</span>}
-          </p>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
+        <div style={{ minWidth: 0, flex: 1, marginRight: '16px' }}>
+          <p style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-foreground)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginBottom: '4px' }}>{videoFileName || '分析结果'}</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span style={{ fontSize: '12px', color: 'var(--color-muted)' }}>{videoFileSize > 0 ? `${(videoFileSize / 1024 / 1024).toFixed(2)} MB` : ''}</span>
+            {analysisData
+              ? <span style={{ fontSize: '11px', color: '#10b981', background: 'rgba(16,185,129,0.1)', padding: '2px 8px', borderRadius: '6px' }}>✓ AI 真实分析</span>
+              : <span style={{ fontSize: '11px', color: '#f59e0b', background: 'rgba(245,158,11,0.1)', padding: '2px 8px', borderRadius: '6px' }}>⚠ Demo 演示数据</span>
+            }
+          </div>
         </div>
-        <button className="btn-primary text-sm">
+        <button className="btn-primary" style={{ fontSize: '13px', padding: '10px 18px', flexShrink: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           导出报告
         </button>
       </div>
 
-      <div className="flex gap-6 flex-col lg:flex-row">
+      {/* Demo mode banner */}
+      {!analysisData && (
+        <div style={{ background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', borderRadius: '12px', padding: '12px 16px', marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+          <p style={{ fontSize: '12px', color: 'rgba(245,158,11,0.85)', lineHeight: 1.6 }}>
+            📊 当前显示演示数据。可能原因：① Gemini API 调用配额已用完（等待约1分钟后重试）② API Key 未配置 ③ 视频超过 4.5MB 限制。
+          </p>
+          <a href="/" style={{ flexShrink: 0, fontSize: '12px', background: '#7c5cfc', color: '#fff', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', textDecoration: 'none', whiteSpace: 'nowrap' }}>重新上传</a>
+        </div>
+      )}
+
+      {/* Partial failure banner — real analysis but some steps failed */}
+      {analysisData && partialFailures > 0 && (
+        <div style={{ background: 'rgba(244,63,94,0.06)', border: '1px solid rgba(244,63,94,0.2)', borderRadius: '12px', padding: '12px 16px', marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+          <p style={{ fontSize: '12px', color: 'rgba(244,63,94,0.85)', lineHeight: 1.6 }}>
+            ⚠️ 部分分析模块失败（{partialFailures} 项），其余内容已正常加载。请切换到失败的 Tab 查看详情，可重新上传视频重试。
+          </p>
+          <a href="/" style={{ flexShrink: 0, fontSize: '12px', background: '#7c5cfc', color: '#fff', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', textDecoration: 'none', whiteSpace: 'nowrap' }}>重新上传</a>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: '20px', alignItems: 'flex-start' }}>
         {/* LEFT: Video Player */}
-        <div className="lg:w-[360px] flex-shrink-0">
-          <div className="glass-card overflow-hidden sticky top-20">
-            <div className="aspect-[9/16] bg-black relative group cursor-pointer" onClick={togglePlay}>
+        <div className="lg:w-[300px] flex-shrink-0">
+          <div className="glass-card overflow-hidden" style={{ position: 'sticky', top: '80px' }}>
+            {/* Video area — click plays/pauses only via the button below */}
+            <div className="aspect-[9/16] bg-black relative" style={{ maxHeight: '60vh' }}>
               {videoUrl ? (
                 <video ref={videoRef} src={videoUrl} className="w-full h-full object-contain"
                   onTimeUpdate={() => videoRef.current && setCurrentTime(videoRef.current.currentTime)}
                   onLoadedMetadata={() => videoRef.current && setDuration(videoRef.current.duration)}
-                  onEnded={() => setIsPlaying(false)} playsInline />
+                  onEnded={() => setIsPlaying(false)} playsInline
+                  onClick={togglePlay} style={{ cursor: 'pointer' }} />
               ) : (
-                <div className="w-full h-full flex items-center justify-center bg-gradient-to-b from-gray-900 to-black">
-                  <p className="text-muted/30 text-xs">视频预览</p>
+                <div className="w-full h-full flex flex-col items-center justify-center gap-3" style={{ background: 'rgba(0,0,0,0.6)' }}>
+                  <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.15)" strokeWidth="1.5"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+                  <p style={{ color: 'rgba(255,255,255,0.3)', fontSize: '12px' }}>暂无视频预览</p>
                 </div>
               )}
-              {/* Play button overlay */}
-              <div className={`absolute inset-0 flex items-center justify-center transition-opacity ${isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'}`}>
-                <div className="w-14 h-14 rounded-full bg-accent/90 flex items-center justify-center shadow-lg shadow-accent/30">
-                  {isPlaying ? (
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-                  ) : (
+              {/* Center play/pause overlay — shown when paused */}
+              {!isPlaying && videoUrl && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <div style={{ width: '52px', height: '52px', borderRadius: '50%', background: 'rgba(124,92,252,0.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 20px rgba(124,92,252,0.4)' }}>
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><polygon points="6 3 20 12 6 21"/></svg>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
-            {/* Controls */}
-            <div className="p-3 space-y-2">
-              <div className="progress-bar cursor-pointer" onClick={handleProgressClick}>
-                <div className="progress-bar-fill" style={{ width: `${duration ? (currentTime / duration) * 100 : 0}%` }} />
-              </div>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <button onClick={togglePlay} className="text-foreground hover:text-accent transition-colors">
-                    {isPlaying ? <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-                    : <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg>}
-                  </button>
-                  <button className="text-muted hover:text-foreground transition-colors" title="音量">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-                  </button>
-                  <input type="range" min="0" max="1" step="0.05" value={volume} onChange={handleVolumeChange} className="w-16 h-1 accent-accent" />
-                  <span className="text-xs text-muted font-mono">{formatTime(currentTime)} / {formatTime(duration || data.videoInfo.duration)}</span>
+
+            {/* Controls bar */}
+            <div style={{ padding: '12px 14px 14px' }}>
+              {/* Progress bar — tall enough to click easily */}
+              <div
+                onClick={handleProgressClick}
+                style={{ height: '20px', display: 'flex', alignItems: 'center', cursor: 'pointer', marginBottom: '10px' }}
+              >
+                <div style={{ width: '100%', height: '4px', background: 'rgba(255,255,255,0.1)', borderRadius: '2px', position: 'relative' }}>
+                  <div style={{ height: '100%', borderRadius: '2px', background: '#7c5cfc', width: `${duration ? (currentTime / duration) * 100 : 0}%`, transition: 'width 0.1s linear' }} />
+                  {/* Scrubber dot */}
+                  <div style={{ position: 'absolute', top: '50%', left: `${duration ? (currentTime / duration) * 100 : 0}%`, transform: 'translate(-50%, -50%)', width: '12px', height: '12px', borderRadius: '50%', background: '#7c5cfc', boxShadow: '0 0 6px rgba(124,92,252,0.6)' }} />
                 </div>
-                <button onClick={toggleFullscreen} className="text-muted hover:text-foreground transition-colors" title="全屏">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </div>
+
+              {/* Time + Controls row */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {/* Play/Pause button */}
+                <button
+                  onClick={togglePlay}
+                  style={{ width: '32px', height: '32px', borderRadius: '8px', background: 'rgba(124,92,252,0.15)', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#a78bfa', flexShrink: 0 }}
+                >
+                  {isPlaying
+                    ? <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+                    : <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg>}
+                </button>
+
+                {/* Time */}
+                <span style={{ fontSize: '11px', color: 'rgba(255,255,255,0.4)', fontFamily: 'monospace', flex: 1 }}>
+                  {formatTime(currentTime)} / {formatTime(duration || 0)}
+                </span>
+
+                {/* Volume */}
+                <input type="range" min="0" max="1" step="0.05" value={volume} onChange={handleVolumeChange}
+                  style={{ width: '52px', accentColor: '#7c5cfc', cursor: 'pointer' }} />
+
+                {/* Fullscreen */}
+                <button onClick={toggleFullscreen}
+                  style={{ width: '28px', height: '28px', borderRadius: '6px', background: 'transparent', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.3)', flexShrink: 0 }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
                 </button>
               </div>
             </div>
@@ -286,34 +371,52 @@ export default function AnalyzePage() {
               {/* ===== TAB: AI PROMPTS ===== */}
               {activeTab === 'prompts' && (
                 <div className="space-y-6">
-                  <div>
-                    <div className="flex items-center justify-between mb-3">
-                      <h2 className="text-sm font-semibold text-foreground">🎨 整体风格提示词</h2>
-                      <button onClick={() => copyToClipboard(data.prompts?.overallPrompt || '', 'overall')} className="btn-secondary text-xs">
-                        {copiedId === 'overall' ? '✓ 已复制' : '📋 复制'}
-                      </button>
+                  {/* Error state for prompts step */}
+                  {isStepFailed(data.prompts) ? (
+                    <div style={{ background: 'rgba(244,63,94,0.06)', border: '1px solid rgba(244,63,94,0.2)', borderRadius: '14px', padding: '20px', textAlign: 'center' }}>
+                      <p style={{ fontSize: '20px', marginBottom: '10px' }}>⚠️</p>
+                      <p style={{ fontSize: '14px', fontWeight: 600, color: '#f43f5e', marginBottom: '6px' }}>AI 提示词生成失败</p>
+                      <p style={{ fontSize: '12px', color: 'rgba(244,63,94,0.7)', marginBottom: '14px', lineHeight: 1.6 }}>
+                        {stepError(data.prompts).includes('503') || stepError(data.prompts).includes('overloaded')
+                          ? 'Gemini 模型暂时过载，请稍等 30 秒后重新上传视频'
+                          : stepError(data.prompts).includes('429') || stepError(data.prompts).includes('RESOURCE_EXHAUSTED')
+                          ? 'API 调用频率超限，请等待 1 分钟后重新上传'
+                          : `错误详情：${stepError(data.prompts).substring(0, 120)}`}
+                      </p>
+                      <a href="/" style={{ display: 'inline-block', fontSize: '13px', background: '#7c5cfc', color: '#fff', padding: '8px 20px', borderRadius: '10px', textDecoration: 'none' }}>重新上传视频</a>
                     </div>
-                    <div className="prompt-card"><p>{data.prompts?.overallPrompt || '分析中...'}</p></div>
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between mb-3">
-                      <h2 className="text-sm font-semibold text-foreground">🎬 分镜提示词</h2>
-                      <button onClick={() => { const all = (data.prompts?.scenePrompts || []).map((p: any) => `[${p.timeRange}]\n${p.prompt}`).join('\n\n'); copyToClipboard(all, 'all'); }}
-                        className="btn-secondary text-xs">{copiedId === 'all' ? '✓ 已复制' : '📋 复制全部'}</button>
-                    </div>
-                    <div className="space-y-3">
-                      {(data.prompts?.scenePrompts || []).map((sp: any, i: number) => (
-                        <div key={i} className="prompt-card">
-                          <div className="flex items-center justify-between mb-2">
-                            <span className="text-xs font-semibold text-accent-light">Scene {i + 1} · {sp.timeRange}</span>
-                            <button onClick={() => copyToClipboard(sp.prompt, `sp-${i}`)} className="btn-secondary text-xs py-1 px-2">{copiedId === `sp-${i}` ? '✓' : '📋'}</button>
-                          </div>
-                          <p>{sp.prompt}</p>
+                  ) : (
+                    <>
+                      <div>
+                        <div className="flex items-center justify-between mb-3">
+                          <h2 className="text-sm font-semibold text-foreground">🎨 整体风格提示词</h2>
+                          <button onClick={() => copyToClipboard(data.prompts?.overallPrompt || '', 'overall')} className="btn-secondary text-xs">
+                            {copiedId === 'overall' ? '✓ 已复制' : '📋 复制'}
+                          </button>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                  {/* AI Video Generation */}
+                        <div className="prompt-card"><p>{data.prompts?.overallPrompt || '分析中...'}</p></div>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-3">
+                          <h2 className="text-sm font-semibold text-foreground">🎬 分镜提示词</h2>
+                          <button onClick={() => { const all = (data.prompts?.scenePrompts || []).map((p: any) => `[${p.timeRange}]\n${p.prompt}`).join('\n\n'); copyToClipboard(all, 'all'); }}
+                            className="btn-secondary text-xs">{copiedId === 'all' ? '✓ 已复制' : '📋 复制全部'}</button>
+                        </div>
+                        <div className="space-y-3">
+                          {(data.prompts?.scenePrompts || []).map((sp: any, i: number) => (
+                            <div key={i} className="prompt-card">
+                              <div className="flex items-center justify-between mb-2">
+                                <span className="text-xs font-semibold text-accent-light">Scene {i + 1} · {sp.timeRange}</span>
+                                <button onClick={() => copyToClipboard(sp.prompt, `sp-${i}`)} className="btn-secondary text-xs py-1 px-2">{copiedId === `sp-${i}` ? '✓' : '📋'}</button>
+                              </div>
+                              <p>{sp.prompt}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                  {/* AI Video Generation — always shown */}
                   <div className="glass-card p-5 glow-border">
                     <h3 className="font-semibold text-foreground mb-2">🚀 一键生成视频</h3>
                     <p className="text-xs text-muted mb-4">将提示词发送到 AI 视频生成平台</p>
@@ -379,7 +482,9 @@ export default function AnalyzePage() {
                     <h2 className="text-sm font-semibold text-foreground mb-2">📥 粘贴评论内容</h2>
                     <textarea className="w-full h-28 bg-surface-hover border border-border rounded-xl p-3 text-sm text-foreground placeholder:text-muted/30 focus:outline-none focus:border-accent/40 resize-none"
                       placeholder="将 TikTok 视频下方的评论复制粘贴到这里..." value={commentText} onChange={e => setCommentText(e.target.value)} />
-                    <button className="btn-primary text-xs mt-2" disabled={isAnalyzingComments}>{isAnalyzingComments ? '⏳ 分析中...' : '🔍 分析评论'}</button>
+                    <button className="btn-primary text-xs mt-2" disabled={isAnalyzingComments || !commentText.trim()} onClick={analyzeComments}>
+                      {isAnalyzingComments ? '⏳ AI 分析中...' : '🔍 分析评论'}
+                    </button>
                   </div>
                   <div className="glass-card p-5 text-center glow-border">
                     <p className="text-xs text-muted mb-1">互动质量评分</p>

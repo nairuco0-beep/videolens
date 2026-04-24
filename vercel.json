@@ -6,6 +6,9 @@
     "app/api/analyze/route.ts": {
       "maxDuration": 300
     },
+    "app/api/upload-video/route.ts": {
+      "maxDuration": 120
+    },
     "app/api/comments/route.ts": {
       "maxDuration": 60
     },

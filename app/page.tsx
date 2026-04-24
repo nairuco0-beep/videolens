@@ -16,6 +16,8 @@ export default function HomePage() {
   const [tiktokLink, setTiktokLink] = useState('');
 
   const steps = ['上传视频', '营销策略', '分镜拆解', 'AI提示词', '语音脚本'];
+  const uploadStepLabel = uploadStatus === 'uploading' ? '视频上传中...' :
+    uploadStatus === 'analyzing' ? `AI分析中 · ${steps[Math.min(analysisStep + 1, 4)]}` : '';
 
   const handleDragOver = useCallback((e: React.DragEvent) => { e.preventDefault(); setIsDragging(true); }, []);
   const handleDragLeave = useCallback(() => setIsDragging(false), []);
@@ -33,30 +35,145 @@ export default function HomePage() {
       setErrorMsg('请上传 MP4、MOV 或 WebM 格式'); setUploadStatus('error');
       setTimeout(() => setUploadStatus('idle'), 3000); return;
     }
-    setFileName(file.name); setIsUploading(true); setUploadStatus('uploading'); setUploadProgress(0); setAnalysisStep(0);
+    if (file.size > 500 * 1024 * 1024) {
+      setErrorMsg('视频不能超过 500MB'); setUploadStatus('error');
+      setTimeout(() => setUploadStatus('idle'), 3000); return;
+    }
+
+    setFileName(file.name); setIsUploading(true); setUploadStatus('uploading');
+    setUploadProgress(3); setAnalysisStep(0);
+
+    const blobUrl = URL.createObjectURL(file);
+
     try {
-      const fd = new FormData(); fd.append('video', file);
-      const xhr = new XMLHttpRequest();
-      xhr.upload.onprogress = (e) => { if (e.lengthComputable) setUploadProgress((e.loaded / e.total) * 30); };
+      // ── STEP 1: Get Gemini API key from server (key stays server-side by default) ──
+      const keyRes = await fetch('/api/gemini-key');
+      if (!keyRes.ok) {
+        throw new Error('API Key 未配置，请在 Vercel 环境变量中设置 GEMINI_API_KEY');
+      }
+      const { apiKey } = await keyRes.json();
+
+      // ── STEP 2: Read file into memory for manual multipart/related construction ──
+      // Gemini Files API requires multipart/related format (NOT multipart/form-data)
+      // FormData sends the wrong Content-Type and Gemini rejects it silently
+      const fileBuffer = await file.arrayBuffer();
+      const fileBytes = new Uint8Array(fileBuffer);
+      setUploadProgress(12);
+
+      // ── STEP 3: Build multipart/related body manually ──
+      const boundary = `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const encoder = new TextEncoder();
+      const metaJson = JSON.stringify({ file: { displayName: file.name } });
+      const headerBytes = encoder.encode(
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaJson}\r\n--${boundary}\r\nContent-Type: ${file.type}\r\n\r\n`
+      );
+      const footerBytes = encoder.encode(`\r\n--${boundary}--`);
+
+      const multipartBody = new Uint8Array(headerBytes.byteLength + fileBytes.byteLength + footerBytes.byteLength);
+      multipartBody.set(headerBytes, 0);
+      multipartBody.set(fileBytes, headerBytes.byteLength);
+      multipartBody.set(footerBytes, headerBytes.byteLength + fileBytes.byteLength);
+
+      // ── STEP 4: Upload to Gemini Files API (multipart/related, browser→Gemini directly) ──
+      const uploadRes = await new Promise<{ uri: string; name: string; mimeType: string }>(
+        (resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) {
+              setUploadProgress(12 + Math.round((e.loaded / e.total) * 50)); // 12→62%
+            }
+          };
+          xhr.onload = () => {
+            if (xhr.status === 200) {
+              try {
+                const d = JSON.parse(xhr.responseText);
+                if (d.file?.uri) {
+                  resolve({ uri: d.file.uri, name: d.file.name, mimeType: d.file.mimeType || file.type });
+                } else {
+                  reject(new Error(`Gemini 响应缺少 URI: ${xhr.responseText.substring(0, 120)}`));
+                }
+              } catch {
+                reject(new Error(`Gemini 响应解析失败: ${xhr.responseText.substring(0, 80)}`));
+              }
+            } else {
+              let msg = `Gemini 上传失败 (HTTP ${xhr.status})`;
+              try { msg = JSON.parse(xhr.responseText)?.error?.message || msg; } catch {}
+              reject(new Error(msg));
+            }
+          };
+          xhr.onerror = () => reject(new Error('网络错误，请检查网络连接'));
+          xhr.open('POST', `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=multipart&key=${apiKey}`);
+          // ⚠️ Must set Content-Type to multipart/related (NOT form-data)
+          xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
+          xhr.send(multipartBody.buffer);
+        }
+      );
+
+
+      // ── STEP 3: Wait for Gemini to finish processing the video ──
+      // Poll until state === 'ACTIVE'
+      let geminiFile = uploadRes;
+      let pollCount = 0;
+      while (pollCount < 30) {
+        const checkRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/${geminiFile.name}?key=${apiKey}`
+        );
+        const checkData = await checkRes.json();
+        if (checkData.state === 'ACTIVE') break;
+        if (checkData.state === 'FAILED') throw new Error('Gemini 视频处理失败');
+        await new Promise(r => setTimeout(r, 3000)); // wait 3s between polls
+        setUploadProgress(62 + Math.min(pollCount * 2, 8)); // 62→70%
+        pollCount++;
+      }
+
+      setUploadProgress(72);
+      setUploadStatus('analyzing');
+
+      // ── STEP 4: Ask server to run AI analysis using the Gemini fileUri ──
       const iv = setInterval(() => setAnalysisStep(p => {
-        const n = p + 1;
-        if (n <= 4) { setUploadProgress(30 + n * 15); setUploadStatus('analyzing'); }
-        if (n > 5) clearInterval(iv);
+        const n = Math.min(p + 1, 4);
+        setUploadProgress(72 + n * 6); // 78→96%
         return n;
-      }), 3000);
-      const res = await new Promise<any>((ok, err) => {
-        xhr.onload = () => { clearInterval(iv); xhr.status === 200 ? ok(JSON.parse(xhr.responseText)) : err(); };
-        xhr.onerror = () => { clearInterval(iv); err(); };
-        xhr.open('POST', '/api/analyze'); xhr.send(fd);
+      }), 6000);
+
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileUri: geminiFile.uri,
+          mimeType: geminiFile.mimeType || file.type,
+          fileName: file.name,
+          fileSize: file.size,
+        }),
       });
+      clearInterval(iv);
+
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        throw new Error(errBody.details || errBody.error || `分析服务错误 ${res.status}`);
+      }
+
+      const result = await res.json();
       setUploadProgress(100); setUploadStatus('done');
-      sessionStorage.setItem('analysisResult', JSON.stringify(res));
-      sessionStorage.setItem('uploadedVideo', JSON.stringify({ id: res.id, fileName: file.name, fileSize: file.size, videoUrl: res.videoUrl }));
-      setTimeout(() => router.push(`/analyze/${res.id}`), 600);
-    } catch {
-      sessionStorage.setItem('uploadedVideo', JSON.stringify({ id: 'demo-001', fileName: file.name, fileSize: file.size, videoUrl: '' }));
-      setUploadProgress(100); setUploadStatus('done');
-      setTimeout(() => router.push('/analyze/demo-001'), 400);
+      sessionStorage.setItem('analysisResult', JSON.stringify(result));
+      sessionStorage.setItem('uploadedVideo', JSON.stringify({
+        id: result.id, fileName: file.name, fileSize: file.size, videoUrl: blobUrl,
+      }));
+      setTimeout(() => router.push(`/analyze/${result.id}`), 600);
+
+    } catch (err: any) {
+      console.error('Upload/analyze failed:', err);
+      const msg = String(err?.message || '');
+      setErrorMsg(
+        msg.includes('API Key') || msg.includes('未配置') ? 'Gemini API Key 未配置，请联系管理员' :
+        msg.includes('网络') ? '网络错误，请检查网络连接后重试' :
+        msg.includes('处理失败') ? 'Gemini 视频处理失败，请重试' :
+        `上传失败：${msg.substring(0, 55)}`
+      );
+      setUploadStatus('error');
+      sessionStorage.setItem('uploadedVideo', JSON.stringify({ id: 'demo-001', fileName: file.name, fileSize: file.size, videoUrl: blobUrl }));
+      sessionStorage.removeItem('analysisResult');
+      setTimeout(() => { setUploadStatus('idle'); setIsUploading(false); router.push('/analyze/demo-001'); }, 4000);
     }
   };
 
