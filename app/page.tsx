@@ -46,73 +46,121 @@ export default function HomePage() {
     const blobUrl = URL.createObjectURL(file);
 
     try {
-      // ── STEP 1: Get Gemini API key from server (key stays server-side by default) ──
+      // ── STEP 1: Get Gemini API key from server ──
       const keyRes = await fetch('/api/gemini-key');
       if (!keyRes.ok) {
         throw new Error('API Key 未配置，请在 Vercel 环境变量中设置 GEMINI_API_KEY');
       }
       const { apiKey } = await keyRes.json();
 
-      // ── STEP 2: Read file into memory for manual multipart/related construction ──
-      // Gemini Files API requires multipart/related format (NOT multipart/form-data)
-      // FormData sends the wrong Content-Type and Gemini rejects it silently
-      const fileBuffer = await file.arrayBuffer();
-      const fileBytes = new Uint8Array(fileBuffer);
-      setUploadProgress(12);
+      // ── STEP 2: Check if this file was already uploaded to Gemini (skip re-upload) ──
+      const cacheKey = `gemini_file_${file.name}_${file.size}`;
+      const cachedUri = sessionStorage.getItem(cacheKey);
+      let geminiFile: { uri: string; name: string; mimeType: string };
 
-      // ── STEP 3: Build multipart/related body manually ──
-      const boundary = `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const encoder = new TextEncoder();
-      const metaJson = JSON.stringify({ file: { displayName: file.name } });
-      const headerBytes = encoder.encode(
-        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaJson}\r\n--${boundary}\r\nContent-Type: ${file.type}\r\n\r\n`
-      );
-      const footerBytes = encoder.encode(`\r\n--${boundary}--`);
-
-      const multipartBody = new Uint8Array(headerBytes.byteLength + fileBytes.byteLength + footerBytes.byteLength);
-      multipartBody.set(headerBytes, 0);
-      multipartBody.set(fileBytes, headerBytes.byteLength);
-      multipartBody.set(footerBytes, headerBytes.byteLength + fileBytes.byteLength);
-
-      // ── STEP 4: Upload to Gemini Files API (multipart/related, browser→Gemini directly) ──
-      const uploadRes = await new Promise<{ uri: string; name: string; mimeType: string }>(
-        (resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              setUploadProgress(12 + Math.round((e.loaded / e.total) * 50)); // 12→62%
-            }
-          };
-          xhr.onload = () => {
-            if (xhr.status === 200) {
-              try {
-                const d = JSON.parse(xhr.responseText);
-                if (d.file?.uri) {
-                  resolve({ uri: d.file.uri, name: d.file.name, mimeType: d.file.mimeType || file.type });
-                } else {
-                  reject(new Error(`Gemini 响应缺少 URI: ${xhr.responseText.substring(0, 120)}`));
-                }
-              } catch {
-                reject(new Error(`Gemini 响应解析失败: ${xhr.responseText.substring(0, 80)}`));
-              }
-            } else {
-              let msg = `Gemini 上传失败 (HTTP ${xhr.status})`;
-              try { msg = JSON.parse(xhr.responseText)?.error?.message || msg; } catch {}
-              reject(new Error(msg));
-            }
-          };
-          xhr.onerror = () => reject(new Error('网络错误，请检查网络连接'));
-          xhr.open('POST', `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=multipart&key=${apiKey}`);
-          // ⚠️ Must set Content-Type to multipart/related (NOT form-data)
-          xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
-          xhr.send(multipartBody.buffer);
+      if (cachedUri) {
+        try {
+          geminiFile = JSON.parse(cachedUri);
+          // Verify the file still exists on Gemini
+          const checkRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/${geminiFile.name}?key=${apiKey}`
+          );
+          const checkData = await checkRes.json();
+          if (checkData.state === 'ACTIVE') {
+            console.log('[upload] Reusing cached Gemini file:', geminiFile.uri);
+            setUploadProgress(70);
+          } else {
+            // File expired or not active, re-upload
+            sessionStorage.removeItem(cacheKey);
+            geminiFile = null as any;
+          }
+        } catch {
+          sessionStorage.removeItem(cacheKey);
+          geminiFile = null as any;
         }
-      );
+      }
 
+      // ── STEP 3: Upload to Gemini if needed (with retry on 429) ──
+      if (!geminiFile) {
+        const fileBuffer = await file.arrayBuffer();
+        const fileBytes = new Uint8Array(fileBuffer);
+        setUploadProgress(10);
 
-      // ── STEP 3: Wait for Gemini to finish processing the video ──
-      // Poll until state === 'ACTIVE'
-      let geminiFile = uploadRes;
+        const boundary = `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const encoder = new TextEncoder();
+        const metaJson = JSON.stringify({ file: { displayName: file.name } });
+        const headerBytes = encoder.encode(
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaJson}\r\n--${boundary}\r\nContent-Type: ${file.type}\r\n\r\n`
+        );
+        const footerBytes = encoder.encode(`\r\n--${boundary}--`);
+
+        const multipartBody = new Uint8Array(headerBytes.byteLength + fileBytes.byteLength + footerBytes.byteLength);
+        multipartBody.set(headerBytes, 0);
+        multipartBody.set(fileBytes, headerBytes.byteLength);
+        multipartBody.set(footerBytes, headerBytes.byteLength + fileBytes.byteLength);
+
+        // Upload with retry: if 429 → wait 15s and retry once
+        const doUpload = () => new Promise<{ uri: string; name: string; mimeType: string }>(
+          (resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.upload.onprogress = (e) => {
+              if (e.lengthComputable) {
+                setUploadProgress(10 + Math.round((e.loaded / e.total) * 50)); // 10→60%
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status === 200) {
+                try {
+                  const d = JSON.parse(xhr.responseText);
+                  if (d.file?.uri) {
+                    resolve({ uri: d.file.uri, name: d.file.name, mimeType: d.file.mimeType || file.type });
+                  } else {
+                    reject(new Error(`Gemini 响应缺少 URI: ${xhr.responseText.substring(0, 120)}`));
+                  }
+                } catch {
+                  reject(new Error(`Gemini 响应解析失败: ${xhr.responseText.substring(0, 80)}`));
+                }
+              } else {
+                let errMsg = '';
+                try { errMsg = JSON.parse(xhr.responseText)?.error?.message || ''; } catch {}
+                const code = xhr.status;
+                if (code === 429) {
+                  reject(new Error(`QUOTA_429:${errMsg || 'Rate limit exceeded'}`));
+                } else {
+                  reject(new Error(errMsg || `Gemini 上传失败 (HTTP ${code})`));
+                }
+              }
+            };
+            xhr.onerror = () => reject(new Error('网络错误，请检查网络连接'));
+            xhr.open('POST', `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=multipart&key=${apiKey}`);
+            xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
+            xhr.send(multipartBody.buffer);
+          }
+        );
+
+        try {
+          geminiFile = await doUpload();
+        } catch (upErr: any) {
+          const upMsg = String(upErr?.message || '');
+          if (upMsg.startsWith('QUOTA_429')) {
+            // 429 rate limit — wait 15s and retry once
+            setUploadProgress(55);
+            setErrorMsg('');
+            setUploadStatus('uploading');
+            console.warn('[upload] 429 quota hit, waiting 15s before retry...');
+            await new Promise(r => setTimeout(r, 15000));
+            setUploadProgress(8);
+            geminiFile = await doUpload(); // retry once — if fails again, throw
+          } else {
+            throw upErr;
+          }
+        }
+
+        // Cache the uploaded file URI for reuse
+        sessionStorage.setItem(cacheKey, JSON.stringify(geminiFile));
+      }
+
+      // ── STEP 4: Wait for Gemini to finish processing the video ──
       let pollCount = 0;
       while (pollCount < 30) {
         const checkRes = await fetch(
@@ -121,7 +169,7 @@ export default function HomePage() {
         const checkData = await checkRes.json();
         if (checkData.state === 'ACTIVE') break;
         if (checkData.state === 'FAILED') throw new Error('Gemini 视频处理失败');
-        await new Promise(r => setTimeout(r, 3000)); // wait 3s between polls
+        await new Promise(r => setTimeout(r, 3000));
         setUploadProgress(62 + Math.min(pollCount * 2, 8)); // 62→70%
         pollCount++;
       }
@@ -129,14 +177,14 @@ export default function HomePage() {
       setUploadProgress(72);
       setUploadStatus('analyzing');
 
-      // ── STEP 4: Ask server to run AI analysis using the Gemini fileUri ──
+      // ── STEP 5: Ask server to run AI analysis using the Gemini fileUri ──
       const iv = setInterval(() => setAnalysisStep(p => {
         const n = Math.min(p + 1, 4);
         setUploadProgress(72 + n * 6); // 78→96%
         return n;
       }), 4000);
 
-      // 90-second timeout: don't let the user wait forever
+      // 90-second timeout
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 90_000);
 
@@ -171,12 +219,14 @@ export default function HomePage() {
       console.error('Upload/analyze failed:', err);
       const msg = String(err?.message || err?.name || '');
       const isAbort = err?.name === 'AbortError' || msg.includes('abort');
+      const isQuota = msg.includes('QUOTA_429') || msg.includes('exceeded') || msg.includes('quota');
       setErrorMsg(
-        isAbort ? 'AI 分析超时（>90秒），请稍后重试或换一个较短视频' :
+        isAbort ? 'AI 分析超时（>90秒），Gemini模型繁忙，请稍等30秒后重试' :
+        isQuota ? 'Gemini API 频率限制，请等待1-2分钟后重试（不要连续点击）' :
         msg.includes('API Key') || msg.includes('未配置') ? 'Gemini API Key 未配置，请联系管理员' :
         msg.includes('网络') ? '网络错误，请检查网络连接后重试' :
         msg.includes('处理失败') ? 'Gemini 视频处理失败，请重试' :
-        `上传失败：${msg.substring(0, 55)}`
+        `分析失败：${msg.substring(0, 80)}`
       );
       setUploadStatus('error');
       sessionStorage.setItem('uploadedVideo', JSON.stringify({ id: 'demo-001', fileName: file.name, fileSize: file.size, videoUrl: blobUrl }));

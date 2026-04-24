@@ -212,7 +212,7 @@ export default function AnalyzePage() {
       {!analysisData && (
         <div style={{ background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', borderRadius: '12px', padding: '12px 16px', marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
           <p style={{ fontSize: '12px', color: 'rgba(245,158,11,0.85)', lineHeight: 1.6 }}>
-            📊 当前显示演示数据。可能原因：① Gemini API 调用配额已用完（等待约1分钟后重试）② API Key 未配置 ③ 视频超过 4.5MB 限制。
+            📊 当前显示演示数据。AI 分析未完成或出错，请返回首页重新上传视频。如果反复失败，请等待1-2分钟后再试（Gemini API 有频率限制）。
           </p>
           <a href="/" style={{ flexShrink: 0, fontSize: '12px', background: '#7c5cfc', color: '#fff', padding: '7px 14px', borderRadius: '8px', cursor: 'pointer', textDecoration: 'none', whiteSpace: 'nowrap' }}>重新上传</a>
         </div>
