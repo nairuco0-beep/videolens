@@ -56,18 +56,19 @@ export default function HomePage() {
       // ── STEP 2: Check if this file was already uploaded to Gemini (skip re-upload) ──
       const cacheKey = `gemini_file_${file.name}_${file.size}`;
       const cachedUri = sessionStorage.getItem(cacheKey);
-      let geminiFile: { uri: string; name: string; mimeType: string };
+      let geminiFile: { uri: string; name: string; mimeType: string } | null = null;
 
       if (cachedUri) {
         try {
-          geminiFile = JSON.parse(cachedUri);
+          const parsed = JSON.parse(cachedUri);
           // Verify the file still exists on Gemini
           const checkRes = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/${geminiFile.name}?key=${apiKey}`
+            `https://generativelanguage.googleapis.com/v1beta/${parsed.name}?key=${apiKey}`
           );
           const checkData = await checkRes.json();
           if (checkData.state === 'ACTIVE') {
-            console.log('[upload] Reusing cached Gemini file:', geminiFile.uri);
+            geminiFile = parsed;
+            console.log('[upload] Reusing cached Gemini file:', parsed.uri);
             setUploadProgress(70);
           } else {
             // File expired or not active, re-upload
