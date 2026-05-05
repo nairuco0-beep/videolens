@@ -2,9 +2,9 @@ import { NextResponse } from 'next/server';
 
 /**
  * GET /api/gemini-key
- * Health-check endpoint: confirms the AI gateway and storage are configured.
- * Returns `blobSupported: true` when Vercel Blob is available,
- * so the client knows whether to use Blob direct-upload or multipart fallback.
+ * Health-check endpoint: confirms the AI gateway is configured.
+ * Local version: always returns blobSupported: false so the client
+ * uses the multipart form upload path (no cloud storage needed).
  */
 export async function GET() {
   const configured = !!process.env.ONEAPI_API_KEY;
@@ -13,11 +13,9 @@ export async function GET() {
     return NextResponse.json({ error: 'ONEAPI_API_KEY not configured' }, { status: 400 });
   }
 
-  const blobSupported = !!process.env.BLOB_READ_WRITE_TOKEN;
-
   return NextResponse.json({
     ok: true,
     gateway: process.env.ONEAPI_BASE_URL || 'https://oneapi.itniotech.cn',
-    blobSupported,
+    blobSupported: false, // local version: always use multipart upload
   });
 }

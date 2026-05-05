@@ -38,72 +38,14 @@ export async function POST(request: NextRequest) {
   try {
     if (!process.env.ONEAPI_API_KEY) {
       return NextResponse.json(
-        { error: 'OneAPI Key 未配置，请在环境变量中设置 ONEAPI_API_KEY', needsApiKey: true },
+        { error: 'OneAPI Key 未配置，请在 .env.local 中设置 ONEAPI_API_KEY', needsApiKey: true },
         { status: 400 },
       );
     }
 
     const contentType = request.headers.get('content-type') || '';
 
-    // ── MODE 1: JSON body with Vercel Blob URL (preferred for Vercel deployment) ──
-    if (contentType.includes('application/json')) {
-      const body = await request.json();
-      const { blobUrl, mimeType, fileName, fileSize, videoBase64 } = body;
-
-      // Sub-mode A: Blob URL path (large files via Vercel Blob)
-      if (blobUrl) {
-        console.log(`[analyze] Blob URL mode: ${fileName} (${((fileSize || 0) / 1024 / 1024).toFixed(2)} MB)`);
-        console.log(`[analyze] Blob URL: ${blobUrl}`);
-
-        const { runFullAnalysisFromUrl } = await import('@/lib/gemini');
-        const mime = mimeType || 'video/mp4';
-
-        const analysis = await runFullAnalysisFromUrl(blobUrl, mime, fileName || 'video');
-        const id = `vid-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        return NextResponse.json({
-          id, fileName, fileSize,
-          analysis,
-          analyzedAt: new Date().toISOString(),
-        });
-      }
-
-      // Sub-mode B: pre-encoded base64 (parallel steps for potential speed gain)
-      if (videoBase64) {
-        console.log(`[analyze] base64 mode: ${fileName}`);
-        const { analyzeVideo } = await import('@/lib/gemini');
-        const mime = mimeType || 'video/mp4';
-
-        const [strategy, scenes, prompts, script] = await Promise.all([
-          safeAnalyze(analyzeVideo, videoBase64, mime, 'strategy', 'strategy'),
-          safeAnalyze(analyzeVideo, videoBase64, mime, 'scenes',   'scenes'),
-          safeAnalyze(analyzeVideo, videoBase64, mime, 'prompts',  'prompts'),
-          safeAnalyze(analyzeVideo, videoBase64, mime, 'script',   'script'),
-        ]);
-
-        const failures = [strategy, scenes, prompts, script].filter(r => r?._error).length;
-        if (failures === 4) {
-          const lastErr = [strategy, scenes, prompts, script].find(r => r?._error);
-          return buildErrorResponse(lastErr?._errorMsg || 'All analysis steps failed');
-        }
-
-        const id = `vid-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        return NextResponse.json({
-          id, fileName, fileSize,
-          partialFailures: failures > 0 ? failures : undefined,
-          analysis: {
-            strategy,
-            scenes: Array.isArray(scenes?.scenes) ? scenes.scenes : (scenes?.scenes ?? scenes),
-            prompts,
-            script,
-          },
-          analyzedAt: new Date().toISOString(),
-        });
-      }
-
-      return NextResponse.json({ error: '缺少 blobUrl 或 videoBase64 参数' }, { status: 400 });
-    }
-
-    // ── MODE 2: Multipart form upload (local dev / small files ≤ 4.5MB) ──
+    // ── Multipart form upload (local mode — all file sizes supported) ──
     if (contentType.includes('multipart/form-data')) {
       const formData = await request.formData();
       const file = formData.get('video') as File;
@@ -127,10 +69,11 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ error: '不支持的 Content-Type' }, { status: 415 });
+    return NextResponse.json({ error: '不支持的 Content-Type，请使用 multipart/form-data' }, { status: 415 });
 
   } catch (error: any) {
     console.error('[analyze] Unhandled error:', error);
     return buildErrorResponse(String(error?.message || ''));
   }
 }
+

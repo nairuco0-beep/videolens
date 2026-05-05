@@ -6,7 +6,7 @@ import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { mockAnalysis, mockComments } from '@/lib/mock-data';
 
-type TabType = 'strategy' | 'scenes' | 'prompts' | 'script' | 'comments';
+type TabType = 'strategy' | 'scenes' | 'prompts' | 'script' | 'comments' | 'rewrite';
 
 const tabs: { key: TabType; label: string; icon: React.ReactNode }[] = [
   { key: 'strategy', label: '营销策略', icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg> },
@@ -14,6 +14,7 @@ const tabs: { key: TabType; label: string; icon: React.ReactNode }[] = [
   { key: 'prompts', label: 'AI提示词', icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> },
   { key: 'script', label: '语音脚本', icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg> },
   { key: 'comments', label: '评论分析', icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg> },
+  { key: 'rewrite', label: '仿写脚本', icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg> },
 ];
 
 // Strategy card icon components
@@ -46,7 +47,16 @@ export default function AnalyzePage() {
   const [commentText, setCommentText] = useState('');
   const [isAnalyzingComments, setIsAnalyzingComments] = useState(false);
   const [commentResults, setCommentResults] = useState<any>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  // Rewrite state
+  const [rewriteProduct, setRewriteProduct] = useState('');
+  const [rewriteTone, setRewriteTone] = useState('');
+  const [isRewriting, setIsRewriting] = useState(false);
+  const [rewriteVariants, setRewriteVariants] = useState<any[]>([]);
+  const [rewriteError, setRewriteError] = useState('');
+  const [expandedVariant, setExpandedVariant] = useState<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const rawResult = useRef<any>(null);
 
   const data = analysisData || mockAnalysis;
   const comments = commentResults || mockComments;
@@ -67,8 +77,7 @@ export default function AnalyzePage() {
     if (storedAnalysis) {
       try {
         const result = JSON.parse(storedAnalysis);
-        // API returns { strategy, scenes, prompts, script } directly
-        // It may be nested under result.analysis or at result level
+        rawResult.current = result; // keep for export
         const src = result.analysis || result;
         if (src.strategy || src.scenes || src.prompts || src.script) {
           setAnalysisData({
@@ -101,6 +110,61 @@ export default function AnalyzePage() {
 
   const copyToClipboard = (text: string, id: string) => {
     navigator.clipboard.writeText(text); setCopiedId(id); setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const exportReport = async () => {
+    setIsExporting(true);
+    try {
+      const stored = sessionStorage.getItem('analysisResult');
+      const result = stored ? JSON.parse(stored) : {};
+      const res = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(result),
+      });
+      if (!res.ok) throw new Error('导出失败');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const cd = res.headers.get('content-disposition') || '';
+      const match = cd.match(/filename="(.+)"/);
+      a.download = match?.[1] || '分析报告.md';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error('Export failed:', e);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const generateRewrite = async () => {
+    if (!rewriteProduct.trim()) return;
+    setIsRewriting(true);
+    setRewriteError('');
+    setRewriteVariants([]);
+    setExpandedVariant(null);
+    try {
+      const stored = sessionStorage.getItem('analysisResult');
+      const result = stored ? JSON.parse(stored) : {};
+      const analysis = result.analysis || result;
+      const res = await fetch('/api/rewrite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ analysis, userProduct: rewriteProduct, userTone: rewriteTone }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: '生成失败' }));
+        throw new Error(err.error);
+      }
+      const data = await res.json();
+      setRewriteVariants(data.variants || []);
+    } catch (e: any) {
+      setRewriteError(e.message || '生成失败，请重试');
+    } finally {
+      setIsRewriting(false);
+    }
   };
 
   const formatTime = (s: number) => `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`;
@@ -202,9 +266,15 @@ export default function AnalyzePage() {
             }
           </div>
         </div>
-        <button className="btn-primary" style={{ fontSize: '13px', padding: '10px 18px', flexShrink: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          导出报告
+        <button
+          className="btn-primary"
+          style={{ fontSize: '13px', padding: '10px 18px', flexShrink: 0, display: 'flex', alignItems: 'center', gap: '6px', opacity: isExporting ? 0.7 : 1 }}
+          onClick={exportReport}
+          disabled={isExporting}
+        >
+          {isExporting
+            ? <><motion.span animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: 'linear' }} style={{ display: 'inline-block' }}>⏳</motion.span> 导出中...</>
+            : <><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> 导出报告</>}
         </button>
       </div>
 
@@ -525,6 +595,125 @@ export default function AnalyzePage() {
                       <div className="space-y-1.5">{comments.painPoints.map((p: string, i: number) => (
                         <div key={i} className="flex items-start gap-2 text-xs"><span className="w-5 h-5 rounded-full bg-accent/10 text-accent-light flex items-center justify-center text-[10px] font-bold flex-shrink-0">{i + 1}</span><span className="text-muted">{p}</span></div>
                       ))}</div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ===== TAB: REWRITE ===== */}
+              {activeTab === 'rewrite' && (
+                <div className="space-y-5">
+                  {/* Input panel */}
+                  <div className="glass-card p-5">
+                    <h2 className="text-sm font-semibold text-foreground mb-1">🔁 仿写脚本生成器</h2>
+                    <p className="text-xs text-muted mb-4">基于爆款视频结构，为你的产品生成 3 个风格各异的仿写脚本</p>
+                    <div className="space-y-3">
+                      <div>
+                        <label className="text-xs text-muted block mb-1">你的产品 / 主题 <span style={{ color: '#f43f5e' }}>*</span></label>
+                        <input
+                          type="text"
+                          value={rewriteProduct}
+                          onChange={e => setRewriteProduct(e.target.value)}
+                          placeholder="例如：ecovox 随身WiFi、美白精华液、考研课程..."
+                          className="w-full h-10 bg-surface-hover border border-border rounded-xl px-3 text-sm text-foreground placeholder:text-muted/30 focus:outline-none focus:border-accent/40"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-muted block mb-1">风格偏好（可选）</label>
+                        <input
+                          type="text"
+                          value={rewriteTone}
+                          onChange={e => setRewriteTone(e.target.value)}
+                          placeholder="例如：轻松幽默、专业权威、温情感人..."
+                          className="w-full h-10 bg-surface-hover border border-border rounded-xl px-3 text-sm text-foreground placeholder:text-muted/30 focus:outline-none focus:border-accent/40"
+                        />
+                      </div>
+                      <button
+                        className="btn-primary text-sm w-full"
+                        disabled={isRewriting || !rewriteProduct.trim()}
+                        onClick={generateRewrite}
+                        style={{ opacity: isRewriting || !rewriteProduct.trim() ? 0.6 : 1 }}
+                      >
+                        {isRewriting ? '⏳ AI 生成中...' : '✨ 生成 3 个仿写脚本'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Error */}
+                  {rewriteError && (
+                    <div style={{ background: 'rgba(244,63,94,0.06)', border: '1px solid rgba(244,63,94,0.2)', borderRadius: '12px', padding: '12px 16px' }}>
+                      <p style={{ fontSize: '12px', color: '#f43f5e' }}>⚠️ {rewriteError}</p>
+                    </div>
+                  )}
+
+                  {/* Loading skeleton */}
+                  {isRewriting && (
+                    <div className="space-y-3">
+                      {[1,2,3].map(i => (
+                        <div key={i} className="glass-card p-4" style={{ opacity: 0.5 }}>
+                          <div style={{ height: '14px', background: 'rgba(255,255,255,0.06)', borderRadius: '6px', marginBottom: '8px', width: '40%' }} />
+                          <div style={{ height: '10px', background: 'rgba(255,255,255,0.04)', borderRadius: '4px', marginBottom: '6px' }} />
+                          <div style={{ height: '10px', background: 'rgba(255,255,255,0.04)', borderRadius: '4px', width: '80%' }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Results */}
+                  {rewriteVariants.length > 0 && (
+                    <div className="space-y-3">
+                      <p className="text-xs text-muted font-semibold uppercase tracking-widest">生成结果 · {rewriteVariants.length} 个版本</p>
+                      {rewriteVariants.map((v: any, i: number) => {
+                        const colors = ['#7c5cfc', '#f43f5e', '#10b981'];
+                        const col = colors[i % colors.length];
+                        const isOpen = expandedVariant === i;
+                        return (
+                          <motion.div key={i} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.08 }}
+                            className="glass-card overflow-hidden"
+                            style={{ border: `1px solid ${isOpen ? col + '40' : 'rgba(255,255,255,0.07)'}` }}>
+                            {/* Header */}
+                            <div
+                              className="flex items-center justify-between p-4 cursor-pointer"
+                              onClick={() => setExpandedVariant(isOpen ? null : i)}
+                            >
+                              <div className="flex items-center gap-3">
+                                <span style={{ width: '36px', height: '36px', borderRadius: '10px', background: `${col}15`, display: 'flex', alignItems: 'center', justifyContent: 'center', color: col, fontWeight: 700, fontSize: '14px' }}>V{i + 1}</span>
+                                <div>
+                                  <p className="text-sm font-semibold text-foreground">{v.style}</p>
+                                  <p className="text-xs text-muted">{v.description}</p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 flex-shrink-0">
+                                <button
+                                  className="btn-secondary text-xs py-1 px-3"
+                                  onClick={e => { e.stopPropagation(); copyToClipboard(v.script || '', `rw-${i}`); }}
+                                >{copiedId === `rw-${i}` ? '✓ 已复制' : '📋 复制'}</button>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                                  style={{ transform: isOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s', color: 'var(--color-muted)' }}>
+                                  <polyline points="6 9 12 15 18 9"/></svg>
+                              </div>
+                            </div>
+                            {/* Hook preview (always visible) */}
+                            {v.hook && (
+                              <div style={{ padding: '0 16px 8px', borderTop: `1px solid ${col}15` }}>
+                                <p className="text-xs text-muted mt-2">🎣 钩子句：</p>
+                                <p style={{ fontSize: '13px', color: col, fontWeight: 600, marginTop: '4px' }}>「{v.hook}」</p>
+                              </div>
+                            )}
+                            {/* Expanded script */}
+                            <AnimatePresence>
+                              {isOpen && (
+                                <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.25 }}
+                                  style={{ overflow: 'hidden' }}>
+                                  <pre className="text-sm text-foreground/85 leading-relaxed whitespace-pre-wrap font-sans p-4 pt-2" style={{ background: `${col}06`, margin: '0 8px 8px', borderRadius: '10px' }}>
+                                    {v.script}
+                                  </pre>
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </motion.div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

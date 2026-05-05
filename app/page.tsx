@@ -3,7 +3,6 @@
 import { useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
-import { upload } from '@vercel/blob/client';
 
 export default function HomePage() {
   const router = useRouter();
@@ -44,77 +43,35 @@ export default function HomePage() {
     setFileName(file.name); setIsUploading(true); setUploadStatus('uploading');
     setUploadProgress(3); setAnalysisStep(0);
 
-    // Local preview URL (for result page)
+    // Local preview URL (stays valid for this tab session)
     const localPreviewUrl = URL.createObjectURL(file);
 
     try {
       // ── STEP 1: Check gateway health ──
       const keyRes = await fetch('/api/gemini-key');
-      if (!keyRes.ok) throw new Error('AI 网关未配置，请联系管理员');
-      const gatewayInfo = await keyRes.json();
-      const hasBlobSupport = !!gatewayInfo.blobSupported;
+      if (!keyRes.ok) throw new Error('AI 网关未配置，请检查 .env.local');
       setUploadProgress(8);
 
-      let uploadedBlobUrl: string | null = null;
-
-      // ── STEP 2: Upload video ──
-      // Path A: Vercel Blob direct upload (bypasses 4.5MB function limit)
-      if (hasBlobSupport) {
-        console.log('[upload] Using Vercel Blob direct upload…');
-        const blob = await upload(file.name, file, {
-          access: 'public',
-          handleUploadUrl: '/api/blob-upload',
-          onUploadProgress: ({ percentage }) => {
-            // Progress maps 8% → 65% during upload phase
-            setUploadProgress(8 + Math.round(percentage * 0.57));
-          },
-        });
-        uploadedBlobUrl = blob.url;
-        console.log('[upload] Blob upload done:', uploadedBlobUrl);
-        setUploadProgress(68);
-      } else {
-        // Path B: Direct multipart POST (local dev, small files)
-        console.log('[upload] Blob not available, using multipart upload…');
-        setUploadProgress(30);
-      }
-
-      // ── STEP 3: Run AI analysis ──
+      // ── STEP 2: Upload + Analyze (multipart, local) ──
       setUploadStatus('analyzing');
       const iv = setInterval(() => setAnalysisStep(p => {
         const n = Math.min(p + 1, 4);
-        // Progress maps 70% → 96% during analysis phase
-        setUploadProgress(70 + n * 6);
+        setUploadProgress(30 + n * 14);
         return n;
       }), 9000);
+
+      const formData = new FormData();
+      formData.append('video', file);
 
       // 5-minute timeout
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 300_000);
 
-      let res: Response;
-      if (uploadedBlobUrl) {
-        // Send Blob URL to server — server downloads + analyses
-        res = await fetch('/api/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            blobUrl: uploadedBlobUrl,
-            mimeType: file.type || 'video/mp4',
-            fileName: file.name,
-            fileSize: file.size,
-          }),
-        });
-      } else {
-        // Direct multipart form upload (local dev fallback)
-        const formData = new FormData();
-        formData.append('video', file);
-        res = await fetch('/api/analyze', {
-          method: 'POST',
-          signal: controller.signal,
-          body: formData,
-        });
-      }
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        signal: controller.signal,
+        body: formData,
+      });
 
       clearTimeout(timeout);
       clearInterval(iv);
@@ -129,7 +86,7 @@ export default function HomePage() {
       sessionStorage.setItem('analysisResult', JSON.stringify(result));
       sessionStorage.setItem('uploadedVideo', JSON.stringify({
         id: result.id, fileName: file.name, fileSize: file.size,
-        videoUrl: uploadedBlobUrl || localPreviewUrl,
+        videoUrl: localPreviewUrl,
       }));
       setTimeout(() => router.push(`/analyze/${result.id}`), 600);
 
@@ -143,7 +100,7 @@ export default function HomePage() {
         isAbort  ? 'AI 分析超时（>5分钟），请稍等后重试' :
         isQuota  ? 'API 调用频率超限，请稍等片刻后重试' :
         isBusy   ? 'AI 服务暂时繁忙，请稍等30秒后重试' :
-        msg.includes('未配置') ? 'AI 网关未配置，请联系管理员' :
+        msg.includes('未配置') ? 'AI 网关未配置，请检查 .env.local' :
         msg.includes('网络')   ? '网络错误，请检查网络连接后重试' :
         `分析失败：${msg.substring(0, 80)}`
       );
@@ -155,6 +112,7 @@ export default function HomePage() {
       setTimeout(() => { setUploadStatus('idle'); setIsUploading(false); router.push('/analyze/demo-001'); }, 4000);
     }
   };
+
 
   // Feature cards
   const features = [
